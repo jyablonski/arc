@@ -16,13 +16,13 @@ import (
 )
 
 // TestRunWithDeps_fullRunContract pins the whole screen: one label column,
-// one right edge, a single arc-worded gate per section, pacman's gate answered
+// one right edge, a single arc-worded gate for the whole run, pacman's gate answered
 // by the proxy because it matches the approval, and routine warnings tallied.
 func TestRunWithDeps_fullRunContract(t *testing.T) {
 	deps := testDepsKernelStable(t)
 	var out bytes.Buffer
 	deps.Out = &out
-	deps.Stdin = stdinWith(t, "y\ny\n")
+	deps.Stdin = stdinWith(t, "y\n")
 	clock := time.Date(2026, 9, 19, 14, 3, 41, 0, time.Local)
 	deps.Now = func() time.Time { clock = clock.Add(700 * time.Millisecond); return clock }
 	deps.RepoPlan = func() ([]PackageChange, error) {
@@ -86,16 +86,17 @@ func TestRunWithDeps_fullRunContract(t *testing.T) {
 		"REPO                                                   2 updates · 601.0 KiB\n"+
 		"    vmaf                3.2.0-1 → 3.2.1-1\n"+
 		"    xxhash              0.8.3-1 → 0.8.4-1\n\n"+
-		"  Upgrade 2 repo packages, 601.0 KiB? [Y/n] \n"+
-		"  ✓ vmaf                3.2.1-1\n"+
-		"  ✓ xxhash              0.8.4-1\n"+
-		"  ✓ hooks               post-transaction complete                       0.7s\n\n"+
 		"AUR                                                    2 updates · 1 ignored\n"+
 		"    cursor-bin          3.21.13-1 → 3.21.16-1   3h ago  pkgver + checksums\n"+
 		"    google-cloud-cli    584.0.0-1 → 585.0.0-1   4h ago  pkgver + checksums\n"+
 		"  · spotify             held at 1:1.2.96.518-2          IgnorePkg\n\n"+
 		"  ✓ review              no build logic changed                     d to diff\n"+
-		"  Upgrade 2 AUR packages? [Y/n] \n"+
+		"  · r upgrades the repo packages only\n"+
+		"  Upgrade 2 repo and 2 AUR packages, 601.0 KiB? [Y/n/r] \n\n"+
+		"APPLY\n"+
+		"  ✓ vmaf                3.2.1-1\n"+
+		"  ✓ xxhash              0.8.4-1\n"+
+		"  ✓ hooks               post-transaction complete                       0.7s\n"+
 		"  ✓ cursor-bin          3.21.16-1                                      38.7s\n"+
 		"  ✓ google-cloud-cli    585.0.0-1                                      12.7s\n"+
 		"  · disk                2.9 MiB net\n"+

@@ -3,6 +3,7 @@ package sysupdate
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jyablonski/arc/internal/arcerrs"
 	"github.com/jyablonski/arc/internal/aurreview"
 	"github.com/jyablonski/arc/internal/output"
 )
@@ -24,9 +26,10 @@ func RunWithDeps(deps Deps, opts Options) (runErr error) {
 	}
 
 	log := newMemoryRunLog()
+	attn := newAttention(d.Stdin, d.Notify)
 	// Acquire sudo before anything is drawn so the password prompt (in sudo's
 	// own wording) never lands inside a section.
-	if authLogStart, err := refreshSudo(d, log); err != nil {
+	if authLogStart, err := refreshSudo(d, log, attn); err != nil {
 		renderer := NewRenderer(d.Out, opts.Verbose)
 		return renderRunFailure(renderer, log, authLogStart, "sudo authentication failed", err)
 	}
@@ -37,6 +40,11 @@ func RunWithDeps(deps Deps, opts Options) (runErr error) {
 
 	var footerNotes []string
 	footerDone := false
+	finish := func() {
+		elapsed := d.Now().Sub(started)
+		renderer.Footer(elapsed, footerNotes...)
+		attn.finished(finishedMessage(renderer, elapsed, runErr != nil))
+	}
 	// Registered before the log-closing defer so it runs after it: every exit
 	// past the header closes with the summary line, and that line reports a
 	// failure to close the log too.
@@ -44,10 +52,11 @@ func RunWithDeps(deps Deps, opts Options) (runErr error) {
 		if footerDone {
 			return
 		}
-		if runErr != nil {
+		// An AUR failure already named itself in the notes.
+		if runErr != nil && !errors.Is(runErr, arcerrs.ErrAURUpdateFailed) {
 			footerNotes = append(footerNotes, renderer.style().Red("failed"))
 		}
-		renderer.Footer(d.Now().Sub(started), footerNotes...)
+		finish()
 	}()
 	defer func() { runErr = closeRunLog(log, runErr) }()
 
@@ -59,7 +68,7 @@ func RunWithDeps(deps Deps, opts Options) (runErr error) {
 		log = persistentLog
 	}
 	log.note("arc update system started")
-	reader := bufio.NewReader(d.Stdin)
+	reader := bufio.NewReader(attn)
 
 	versionsBeforeKeyring, versionErr := d.InstalledVersions()
 	syncStarted := d.Now()
@@ -91,20 +100,55 @@ func RunWithDeps(deps Deps, opts Options) (runErr error) {
 		kernelPackagesBefore = make(map[string]string)
 	}
 
-	applied, declined, err := runRepoUpdate(d, renderer, log, reader, opts.AssumeYes)
+	var plan upgradePlan
+	if plan.repo, err = planRepo(d, renderer, log); err != nil {
+		return err
+	}
+	if !opts.SkipAUR {
+		renderer.Blank()
+		if d.CheckYayAvailable() {
+			plan.aur = planAUR(d, renderer, opts.ShowDiff)
+		} else {
+			renderer.Section("AUR", "")
+			renderer.Warning("yay is not available, skipping AUR updates")
+		}
+	} else if len(plan.repo) > 0 {
+		renderer.Blank()
+	}
+
+	approved, err := approveUpgrade(d, renderer, log, reader, &plan, opts)
 	if err != nil {
 		return err
 	}
-	if declined {
+	if len(plan.repo) > 0 && !approved.repo {
 		renderer.Warning("repository databases were synchronized but the upgrade was declined; complete a full system upgrade before installing packages")
 		renderer.LogPath(log.path)
 		log.note("repository upgrade declined")
 		footerNotes = append(footerNotes, "repo upgrade declined")
 		return nil
 	}
+	if approved.note != "" {
+		footerNotes = append(footerNotes, approved.note)
+	}
+
+	// Everything below runs unattended unless something leaves the plan.
+	runAUR := approved.aur || (plan.aur != nil && plan.aur.run && plan.aur.result == nil)
+	if approved.repo || runAUR {
+		renderer.Blank()
+		renderer.Section("APPLY", "")
+		defer attn.keepSudo(d, sudoKeepAlive)()
+	}
+	if approved.repo {
+		if authLogStart, err := refreshSudo(d, log, attn); err != nil {
+			return renderRunFailure(renderer, log, authLogStart, "sudo authentication failed", err)
+		}
+		if err := applyRepo(d, renderer, log, plan.repo); err != nil {
+			return err
+		}
+	}
 
 	kernelPackagesAfter := kernelPackagesBefore
-	if applied {
+	if approved.repo {
 		kernelPackagesAfter, err = d.KernelVersions()
 		if err != nil {
 			renderer.Warning(fmt.Sprintf("failed to get kernel packages after update: %v", err))
@@ -120,20 +164,28 @@ func RunWithDeps(deps Deps, opts Options) (runErr error) {
 		renderer.Warning(rebootMsg)
 	}
 
-	if !opts.SkipAUR {
-		renderer.Blank()
-		if d.CheckYayAvailable() {
-			if note := runAURUpdate(d, renderer, log, reader, opts); note != "" {
-				footerNotes = append(footerNotes, note)
-			}
-		} else {
-			renderer.Section("AUR", "")
-			renderer.Warning("yay is not available, skipping AUR updates")
+	// An AUR failure is reported at the end: it must not cost the cache
+	// cleanup or the reboot prompt a finished repo upgrade still needs.
+	var aurErr error
+	switch {
+	case runAUR:
+		var note string
+		note, aurErr = applyAUR(d, renderer, log, reader, attn, plan.aur, opts)
+		if aurErr != nil {
+			aurErr = fmt.Errorf("%w: %w", arcerrs.ErrAURUpdateFailed, aurErr)
+			log.note(aurErr.Error())
+			note = renderer.style().Red("AUR failed")
 		}
+		if note != "" {
+			footerNotes = append(footerNotes, note)
+		}
+	case plan.aur != nil && !plan.aur.run:
+		// Nothing to install, so there is no plan to mismatch.
+		_ = commitAURResult(d, renderer, plan.aur.result, nil, nil)
 	}
 	if !opts.SkipCache {
 		cacheStarted := d.Now()
-		if cacheAuthLogStart, err := refreshSudo(d, log); err != nil {
+		if cacheAuthLogStart, err := refreshSudo(d, log, attn); err != nil {
 			renderer.Warning(fmt.Sprintf("package cache authentication failed: %v", err))
 			renderer.FailureTail(log.tailFrom(cacheAuthLogStart))
 		} else {
@@ -155,11 +207,12 @@ func RunWithDeps(deps Deps, opts Options) (runErr error) {
 
 	if rebootNeeded {
 		// The summary belongs above the reboot question, which ends the run.
-		renderer.Footer(d.Now().Sub(started), footerNotes...)
+		runErr = aurErr
+		finish()
 		footerDone = true
-		return promptReboot(renderer, reader, d.RunInteractive)
+		return errors.Join(aurErr, promptReboot(renderer, reader, d.RunInteractive))
 	}
-	return nil
+	return aurErr
 }
 
 // refreshSudo renews (or re-prompts for) sudo credentials in the foreground.
@@ -167,41 +220,35 @@ func RunWithDeps(deps Deps, opts Options) (runErr error) {
 // (5 minutes by default) can lapse during the wait, and the next sudo would
 // otherwise prompt underneath a progress line. It returns the log position for
 // failure tails.
-func refreshSudo(d Deps, log *runLog) (int64, error) {
+func refreshSudo(d Deps, log *runLog, attn *attention) (int64, error) {
 	start := log.command("sudo", "-v")
-	return start, d.RunLogged(log.Writer(), true, "sudo", "-v")
+	return start, attn.during("sudo needs your password", func() error {
+		return d.RunLogged(log.Writer(), true, "sudo", "-v")
+	})
 }
 
-// runAURUpdate reviews pending AUR updates, asks once in arc's wording, and
-// runs yay behind the stdin proxy. It returns a footer note for outcomes
-// the summary line should mention.
-func runAURUpdate(d Deps, renderer Renderer, log *runLog, reader *bufio.Reader, opts Options) string {
-	// Triage before yay builds anything; the baseline is committed only when
-	// the installed result matches the reviewed plan, so a takeover rejected
-	// at the gate stays flagged on the next run.
-	result, runYay := runAURReview(d, renderer, opts.ShowDiff)
-	if !runYay {
-		commitAURResult(d, renderer, result, nil)
-		return ""
-	}
-
+// applyAUR confirms the approved packages are unchanged and runs yay behind
+// the stdin proxy. It returns a footer note for outcomes the summary line
+// should mention, and an error when approved updates did not install.
+func applyAUR(d Deps, renderer Renderer, log *runLog, reader *bufio.Reader, attn *attention, plan *aurPlan, opts Options) (string, error) {
 	var approved map[string]bool
-	if result != nil {
-		ok, err := approveAUR(renderer, reader, result)
+	var versions map[string]string
+	if plan.result != nil {
+		ok, note, err := confirmAUR(d, renderer, reader, log, plan, opts)
 		if err != nil {
-			renderer.Warning(fmt.Sprintf("AUR approval failed: %v", err))
-			return "AUR skipped"
+			renderer.Warning(fmt.Sprintf("AUR upgrade stopped: %v", err))
+			return "", err
 		}
 		if !ok {
-			renderer.Info("AUR upgrade skipped")
-			log.note("AUR upgrade declined")
-			return "AUR declined"
+			return note, nil
 		}
-		approved = make(map[string]bool, len(result.Updates))
-		for _, u := range result.Updates {
+		approved = make(map[string]bool, len(plan.result.Updates))
+		for _, u := range plan.result.Updates {
 			approved[u.Name] = true
 		}
+		versions = approvedVersions(plan.result)
 	}
+	result := plan.result
 
 	yayArgs := []string{
 		"-Syu", "--aur",
@@ -218,16 +265,16 @@ func runAURUpdate(d Deps, renderer Renderer, log *runLog, reader *bufio.Reader, 
 
 	// yay calls sudo itself once it has built; a credential that lapsed while
 	// the gate waited must be renewed here, before yay's output is proxied.
-	if authLogStart, err := refreshSudo(d, log); err != nil {
+	if authLogStart, err := refreshSudo(d, log, attn); err != nil {
 		renderer.Warning(fmt.Sprintf("AUR authentication failed: %v", err))
 		renderer.FailureTail(log.tailFrom(authLogStart))
-		return "AUR skipped"
+		return "", fmt.Errorf("sudo authentication failed: %w", err)
 	}
 
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		renderer.Warning(fmt.Sprintf("yay update failed: %v", err))
-		return ""
+		return "", err
 	}
 	yayLogStart := log.command("yay", yayArgs...)
 	yayOutput := newAUROutput(log.Writer(), renderer, aurOutputOptions{
@@ -235,6 +282,7 @@ func runAURUpdate(d Deps, renderer Renderer, log *runLog, reader *bufio.Reader, 
 		answers:      stdinW,
 		input:        reader,
 		approved:     approved,
+		versions:     versions,
 		now:          d.Now,
 	})
 	err = d.RunAUR(yayOutput, stdinR, "yay", yayArgs...)
@@ -242,79 +290,81 @@ func runAURUpdate(d Deps, renderer Renderer, log *runLog, reader *bufio.Reader, 
 	_ = stdinR.Close()
 	yayOutput.Finish()
 	renderer.ResetLine()
+	// Declining one of yay's own gates makes yay fail or stop short; that is
+	// the person's choice, not a failed update.
+	declined := yayOutput.Declined()
 	if err != nil {
+		if declined {
+			renderer.Info("AUR upgrade stopped at your answer")
+			return "AUR declined", nil
+		}
 		renderer.Warning(fmt.Sprintf("yay update failed: %v", err))
 		renderer.FailureTail(log.tailFrom(yayLogStart))
-		return ""
+		return "", err
 	}
-	commitAURResult(d, renderer, result, yayOutput.BuildTimes())
+	if err := commitAURResult(d, renderer, result, yayOutput.BuildTimes(), yayOutput.Accepted()); err != nil {
+		if declined {
+			return "AUR declined", nil
+		}
+		return "", err
+	}
 	// pacman reports the net size only once the built packages exist, so it
 	// lands here rather than in the section summary or the prompt.
 	if net := yayOutput.NetBytes(); net > 0 {
 		renderer.InfoResult("disk", output.Bytes(net)+" net")
 	}
-	return ""
+	return "", nil
 }
 
-// approveAUR is the single AUR gate. Enter means yes unless the review found
-// a high-signal problem, in which case Enter means no. "d" prints every diff
-// and asks again.
-func approveAUR(renderer Renderer, reader *bufio.Reader, result *aurreview.Result) (bool, error) {
-	defaultYes := true
-	for _, f := range result.Findings {
-		if f.Severity == aurreview.High {
-			defaultYes = false
-		}
-	}
-	label := fmt.Sprintf("Upgrade %d AUR %s?", len(result.Updates), plural(len(result.Updates), "package", "packages"))
-	for {
-		renderer.Prompt(label, defaultYes)
-		response, err := reader.ReadString('\n')
-		renderer.EndPrompt()
-		if err != nil && response == "" {
-			return false, err
-		}
-		switch strings.ToLower(strings.TrimSpace(response)) {
-		case "":
-			return defaultYes, nil
-		case "y", "yes":
-			return true, nil
-		case "d", "diff":
-			if !printAURDiffs(renderer, result, func(aurreview.Change) bool { return true }) {
-				renderer.Info("no build-file diffs available; arc has no trusted snapshot to compare against")
-			}
-			renderer.Blank()
-		default:
-			return false, nil
-		}
-	}
-}
-
-func commitAURResult(d Deps, renderer Renderer, result *aurreview.Result, builds map[string]time.Duration) {
+// commitAURResult advances the trusted baseline once the installed versions
+// match the plan. Only a mismatch is an error: failing to verify or save the
+// baseline leaves the packages flagged for next time but installed. accepted
+// holds unreviewed versions the person chose to install; they count as
+// upgraded but never become trusted.
+func commitAURResult(d Deps, renderer Renderer, result *aurreview.Result, builds map[string]time.Duration, accepted map[string]string) error {
 	if result == nil || d.CommitAUR == nil {
-		return
+		return nil
 	}
 	installed := map[string]string{}
+	trusted := true
 	if len(result.Updates) > 0 {
 		var err error
 		installed, err = d.ForeignPackages()
 		if err != nil {
 			renderer.Warning(fmt.Sprintf("AUR result could not be verified; provenance baseline not saved: %v", err))
-			return
+			return nil
 		}
 		if mismatches := aurResultMismatches(result, installed); len(mismatches) > 0 {
 			renderer.Warning("AUR result did not match the approved plan; provenance baseline not saved: " + strings.Join(mismatches, "; "))
-			return
+			if len(aurResultMismatches(withAccepted(result, accepted), installed)) > 0 {
+				return errors.New("installed packages do not match the approved plan")
+			}
+			trusted = false
 		}
 	}
-	if err := d.CommitAUR(result); err != nil {
-		renderer.Warning(fmt.Sprintf("AUR provenance baseline not saved: %v", err))
-		return
+	if trusted {
+		if err := d.CommitAUR(result); err != nil {
+			renderer.Warning(fmt.Sprintf("AUR provenance baseline not saved: %v", err))
+			return nil
+		}
 	}
 	for _, update := range result.Updates {
 		renderer.PackageResult(PackageChange{Name: update.Name, FromVersion: update.InstalledVersion, ToVersion: installed[update.Name]}, builds[packageBase(update)])
 	}
 	renderer.countUpgraded(len(result.Updates))
+	return nil
+}
+
+// withAccepted is the plan with the versions the person accepted in place of
+// the reviewed ones.
+func withAccepted(result *aurreview.Result, accepted map[string]string) *aurreview.Result {
+	updates := slices.Clone(result.Updates)
+	for i, u := range updates {
+		if version := accepted[u.Name]; version != "" {
+			updates[i].TargetVersion = version
+		}
+	}
+	return &aurreview.Result{Updates: updates}
 }
 
 func packageBase(u aurreview.Update) string {
@@ -346,20 +396,28 @@ func renderRunFailure(renderer Renderer, log *runLog, logStart int64, message st
 	return fmt.Errorf("%s: %w", message, err)
 }
 
-// runAURReview fetches AUR metadata and prints the AUR section: the plan with
+// reviewAUR runs the review behind a progress line.
+func reviewAUR(d Deps, renderer Renderer, installed map[string]string, progress string) (*aurreview.Result, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	defer renderer.Progress(progress)()
+	return d.ReviewAUR(ctx, installed)
+}
+
+// planAUR fetches AUR metadata and prints the AUR section: the plan with
 // each package's change classification, held packages, and the review verdict.
 // It never blocks the update: a failed review falls back to yay's own diffs.
-// The returned result carries the baseline to commit after verification.
-func runAURReview(d Deps, renderer Renderer, showDiff bool) (*aurreview.Result, bool) {
+// The plan's result carries the baseline to commit after verification.
+func planAUR(d Deps, renderer Renderer, showDiff bool) *aurPlan {
 	if d.ForeignPackages == nil || d.ReviewAUR == nil {
 		renderer.Section("AUR", "")
-		return nil, true
+		return &aurPlan{run: true}
 	}
 	installed, err := d.ForeignPackages()
 	if err != nil {
 		renderer.Section("AUR", "")
 		renderer.Warning(fmt.Sprintf("AUR review unavailable: %v", err))
-		return nil, true
+		return &aurPlan{run: true}
 	}
 	installed, ignored, ignoreErr := excludeIgnored(d, installed)
 	renderer.countIgnored(len(ignored))
@@ -374,25 +432,21 @@ func runAURReview(d Deps, renderer Renderer, showDiff bool) (*aurreview.Result, 
 		} else {
 			renderer.InfoResult("review", "no eligible updates")
 		}
-		return nil, false
+		return &aurPlan{}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	stopProgress := renderer.Progress("reviewing AUR packages…")
-	result, err := d.ReviewAUR(ctx, installed)
-	stopProgress()
+	result, err := reviewAUR(d, renderer, installed, "reviewing AUR packages…")
 	if err != nil {
 		renderer.Section("AUR", aurSummary(0, len(ignored), renderer.style().Sep()))
 		renderer.Plan(nil, ignored...)
 		renderer.Warning(fmt.Sprintf("AUR review unavailable, yay will show its own diffs: %v", err))
-		return nil, true
+		return &aurPlan{run: true}
 	}
 	if ignoreErr != nil {
 		renderer.Warning(ignoreErr.Error())
 	}
 	printAURReview(renderer, result, ignored, d.Now(), showDiff)
-	return result, len(result.Updates) > 0
+	return &aurPlan{installed: installed, ignored: ignored, result: result, run: len(result.Updates) > 0}
 }
 
 // excludeIgnored drops packages matched by pacman.conf IgnorePkg (exact or

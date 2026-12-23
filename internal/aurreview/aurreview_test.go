@@ -715,3 +715,37 @@ func TestReview_unfetchableFilesCarryAVerdict(t *testing.T) {
 	require.False(t, change.Routine)
 	require.Equal(t, "build files unavailable", change.Summary)
 }
+
+func TestSameReview_detectsAPushAfterTheFirstReview(t *testing.T) {
+	alice, mallory := "alice", "mallory"
+	base := pkgMeta{version: "2.0-1", maintainer: &alice, lastModified: 100, pkgbuild: "pkgver=2.0\nsource=(https://example.com/a)\n"}
+	tests := []struct {
+		name string
+		edit func(*pkgMeta)
+		same bool
+	}{
+		{"nothing pushed", func(*pkgMeta) {}, true},
+		{"flagged out of date", func(m *pkgMeta) { ts := int64(5); m.outOfDate = &ts }, true},
+		{"new version", func(m *pkgMeta) { m.version = "2.1-1" }, false},
+		{"same version, new push", func(m *pkgMeta) { m.lastModified = 101 }, false},
+		{"same version, new contents", func(m *pkgMeta) { m.pkgbuild += "build() { make; }\n" }, false},
+		{"new maintainer", func(m *pkgMeta) { m.maintainer = &mallory }, false},
+		{"files no longer available", func(m *pkgMeta) { m.files = map[string]string{} }, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := map[string]pkgMeta{"foo": base}
+			rv := aurreview.New(filepath.Join(t.TempDir(), "state.json"))
+			rv.HTTP = &boundary.HTTPDoerMock{DoFunc: router(t, meta, nil)}
+			first, err := rv.Review(context.Background(), map[string]string{"foo": "1.0-1"})
+			require.NoError(t, err)
+
+			changed := base
+			tt.edit(&changed)
+			meta["foo"] = changed
+			second, err := rv.Review(context.Background(), map[string]string{"foo": "1.0-1"})
+			require.NoError(t, err)
+			require.Equal(t, tt.same, first.SameReview(second))
+		})
+	}
+}

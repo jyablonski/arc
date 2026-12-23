@@ -56,8 +56,14 @@ type aurOutputOptions struct {
 	// approved are the package names approved at arc's prompt. nil means no
 	// arc-level approval happened and every gate is surfaced.
 	approved map[string]bool
+	// versions are the approved versions by package name. A package without
+	// an entry may install at any version.
+	versions map[string]string
 	now      func() time.Time
 }
+
+// versionDrift is a built package whose version is not the approved one.
+type versionDrift struct{ name, got, want string }
 
 // aurOutput keeps yay's complete output in the run log while reducing its
 // terminal stream to arc-worded prompts, promoted warnings and errors, and
@@ -81,7 +87,11 @@ type aurOutput struct {
 	installPlan   bool
 	installLines  []string
 	installNames  []string
+	installDrift  []versionDrift
 	unapproved    map[string]bool
+	declined      bool
+	buildFailed   bool
+	accepted      map[string]string
 	packageName   string
 	diffPackage   string
 	diffFile      string
@@ -112,6 +122,7 @@ func newAUROutput(log io.Writer, renderer Renderer, opts aurOutputOptions) *aurO
 		out:          renderer.writer(),
 		opts:         opts,
 		unapproved:   make(map[string]bool),
+		accepted:     make(map[string]string),
 		warnings:     make(map[string]struct{}),
 		builds:       make(map[string]time.Duration),
 		stopProgress: func() {},
@@ -153,6 +164,21 @@ func (w *aurOutput) BuildTimes() map[string]time.Duration {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.builds
+}
+
+// Declined reports whether yay stopped short because the person refused one
+// of its gates. A build that failed on its own is still a failure.
+func (w *aurOutput) Declined() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.declined && !w.buildFailed
+}
+
+// Accepted maps packages to the unreviewed version the person chose to install.
+func (w *aurOutput) Accepted() map[string]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.accepted
 }
 
 // NetBytes is pacman's reported net upgrade size across AUR transactions.
@@ -302,6 +328,8 @@ func (w *aurOutput) processLine(raw string) {
 	}
 	if strings.HasPrefix(line, "==> ERROR:") || strings.HasPrefix(line, "error:") {
 		w.stopPhase()
+		// Only makepkg uses this prefix, so it is never the echo of a "no".
+		w.buildFailed = w.buildFailed || strings.HasPrefix(line, "==> ERROR:")
 		w.renderer.Error(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "==> ERROR:"), "error:")))
 		return
 	}
@@ -369,7 +397,7 @@ func (w *aurOutput) processLine(raw string) {
 		w.closeBuild()
 		w.installPlan = true
 		w.installLines = []string{line}
-		w.installNames = nil
+		w.installNames, w.installDrift = nil, nil
 		if i := strings.Index(rest, ")"); i >= 0 {
 			w.addInstallNames(rest[i+1:])
 		}
@@ -393,6 +421,14 @@ func (w *aurOutput) addInstallNames(list string) {
 	for _, file := range strings.Fields(list) {
 		if name := packageNameFromFile(file); name != "" {
 			w.installNames = append(w.installNames, name)
+			got := strings.TrimPrefix(file, name+"-")
+			want := w.opts.versions[strings.TrimSuffix(name, "-debug")]
+			if v, exact := w.opts.versions[name]; exact {
+				want = v
+			}
+			if want != "" && got != want {
+				w.installDrift = append(w.installDrift, versionDrift{name, got, want})
+			}
 		}
 	}
 }
@@ -558,11 +594,11 @@ func (w *aurOutput) handlePrompt(raw string) {
 	case strings.HasPrefix(line, "Proceed with installation?"):
 		// pacman's gate. Auto-approve only a transaction made entirely of
 		// approved packages (and their -debug splits).
-		names := w.installNames
+		names, drift := w.installNames, w.installDrift
 		lines := w.installLines
-		w.installPlan, w.installNames, w.installLines = false, nil, nil
+		w.installPlan, w.installNames, w.installDrift, w.installLines = false, nil, nil, nil
 		outside := w.outsidePlan(names)
-		if approved && len(names) > 0 && len(outside) == 0 {
+		if approved && len(names) > 0 && len(outside) == 0 && len(drift) == 0 {
 			w.answer("y", "pacman transaction matches the approved plan")
 			return
 		}
@@ -576,17 +612,35 @@ func (w *aurOutput) handlePrompt(raw string) {
 			w.ask("Install the packages above?", defaultYes)
 			return
 		}
-		w.renderer.Info(fmt.Sprintf("pacman wants to install %s not in the approved plan: %s",
-			output.Count(len(outside), "package", "packages"), strings.Join(outside, ", ")))
+		if len(outside) > 0 {
+			w.renderer.Info(fmt.Sprintf("pacman wants to install %s not in the approved plan: %s",
+				output.Count(len(outside), "package", "packages"), strings.Join(outside, ", ")))
+		}
+		if len(drift) > 0 {
+			// yay built something newer than the files arc showed, so nobody
+			// has read it: Enter must not install it.
+			shown := make([]string, len(drift))
+			for i, v := range drift {
+				shown[i] = fmt.Sprintf("%s %s (approved %s)", v.name, v.got, v.want)
+			}
+			w.renderer.Warning(fmt.Sprintf("yay built %s arc did not review: %s",
+				output.Count(len(drift), "version", "versions"), strings.Join(shown, ", ")))
+			if w.ask("Install anyway?", false) {
+				for _, v := range drift {
+					w.accepted[v.name] = v.got
+				}
+			}
+			return
+		}
 		w.ask("Install them?", defaultYes)
 	default:
 		w.flushSelections()
 		for _, l := range w.installLines {
 			w.nativeLine(l)
 		}
-		w.installPlan, w.installNames, w.installLines = false, nil, nil
+		w.installPlan, w.installNames, w.installDrift, w.installLines = false, nil, nil, nil
 		_, _ = fmt.Fprintf(w.out, "  %s ", line)
-		answer := w.readAnswer()
+		answer, _ := w.readAnswer()
 		w.renderer.EndPrompt()
 		w.forward(answer)
 	}
@@ -603,22 +657,32 @@ func (w *aurOutput) outsidePlan(names []string) []string {
 	return outside
 }
 
-// ask surfaces a gate in arc's wording and forwards the person's answer.
-func (w *aurOutput) ask(label string, defaultYes bool) {
+// ask surfaces a gate in arc's wording, forwards the person's answer, and
+// reports whether it was an explicit yes.
+func (w *aurOutput) ask(label string, defaultYes bool) bool {
 	w.renderer.Prompt(label, defaultYes)
-	answer := w.readAnswer()
+	answer, answered := w.readAnswer()
 	w.renderer.EndPrompt()
+	if strings.TrimSpace(answer) == "" && !defaultYes {
+		answer = "n" // the default arc showed, whatever the subprocess assumes
+	}
+	normalized := strings.ToLower(strings.TrimSpace(answer))
+	if answered && strings.HasPrefix(normalized, "n") {
+		w.declined = true
+	}
 	w.forward(answer)
+	return normalized == "y" || normalized == "yes"
 }
 
 // readAnswer reads one line from the person. A closed or failed input
-// answers "n": an unanswerable gate must never default to installing.
-func (w *aurOutput) readAnswer() string {
+// answers "n": an unanswerable gate must never default to installing. answered
+// is false then, because nobody chose it.
+func (w *aurOutput) readAnswer() (answer string, answered bool) {
 	line, err := w.opts.input.ReadString('\n')
 	if err != nil && line == "" {
-		return "n"
+		return "n", false
 	}
-	return strings.TrimRight(line, "\r\n")
+	return strings.TrimRight(line, "\r\n"), true
 }
 
 func (w *aurOutput) answer(value, reason string) {

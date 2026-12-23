@@ -41,6 +41,16 @@ A window below 20% remaining makes that line a warning, and an exhausted window 
 
 Window names are normalized across providers (`5 hour`, `7 day`, `7 day · opus`, `month · api`). JSON keeps each provider's own wording in `label` and adds arc's name in `window`, along with provider-specific details that are not shown in the table.
 
+## Subscription value
+
+arc can compare what you pay with what this month's local Claude Code and Codex usage would have cost at API rates. Add your monthly prices in USD to `~/.config/arc/ai.json` (`~/Library/Application Support/arc/ai.json` on macOS):
+
+```json
+{ "subscriptions": { "claude": 20, "codex": 20 } }
+```
+
+Replace the example prices with your own. Until the file exists, the report ends with a one-line reminder. Cursor is left out because it keeps no local token history.
+
 ## Cache
 
 The cache is stored at `~/.cache/arc/ai-usage.json` on Linux and the platform's equivalent user cache directory elsewhere. It contains aggregated usage values, not credentials. Cached results are reused for 45 seconds during a normal all-provider run.

@@ -1,6 +1,6 @@
 # Reviewing AUR updates
 
-`arc update system` summarizes pending AUR updates, classifies what changed in each package's build files, and asks once before anything is built. Arc keeps routine source, compiler, test, and packaging output out of the terminal while showing important warnings and concise progress. Use `--log` to save the complete raw output to a private file.
+`arc update system` summarizes pending AUR updates, classifies what changed in each package's build files, and asks once, together with the repo packages, before anything is installed. Arc keeps routine source, compiler, test, and packaging output out of the terminal while showing important warnings and concise progress. Use `--log` to save the complete raw output to a private file.
 
 Arc trusts a reviewed snapshot only after the installed state matches the reviewed plan. A canceled or unsuccessful update remains flagged next time. See [platforms](platforms.md) for the checks and state locations.
 
@@ -13,7 +13,8 @@ AUR                                                    2 updates · 1 ignored
   · spotify             held at 1:1.2.96.518-2          IgnorePkg
 
   ✓ review              no build logic changed                     d to diff
-  Upgrade 2 AUR packages? [Y/n]
+  · r upgrades the repo packages only
+  Upgrade 2 repo and 2 AUR packages, 601.0 KiB? [Y/n/r]
 ```
 
 The last column is arc's classification of that package's files against the last trusted snapshot. It names what moved — `pkgver`, `checksums`, `metadata`, `depends`, `source`, `install`, or a build function such as `package()` — and any file that is not the `PKGBUILD` by name.
@@ -24,9 +25,15 @@ Anything else — a changed `source`, a touched `prepare()`/`build()`/`package()
 
 "Build file" deliberately includes more than the literal `PKGBUILD`. AUR repositories can also contain `.install` scripts, hooks, patches, and local helpers; those files can carry the actual payload and are classified, scanned, and diffed too.
 
-## One gate per section
+## One gate per run
 
-Enter approves. When the scan produced a HIGH finding the default flips to `[y/N]`, so Enter declines. Answering `n` skips yay entirely and leaves the packages flagged for next time.
+The repo and AUR plans are shown together and approved with one answer, so the rest of the run needs nobody at the keyboard. Enter approves. When the scan produced a HIGH finding the default flips to `N`, so Enter declines everything. Answer `r` to upgrade only the repo packages, which leaves the AUR packages flagged for next time. `--yes` approves only the repo half; AUR packages are still asked about.
+
+An approval can sit unanswered for hours, and yay always builds the latest push. So arc reviews the AUR packages again after you answer and once more immediately before yay starts. If a version, push time, maintainer, or build file moved, arc shows the new plan and asks again. If it cannot repeat the review, it does not run yay. At pacman's gate it also compares the built versions with the approved ones, and there Enter declines. What remains is a push that keeps the same version and lands in the moments between that last check and yay's own download.
+
+While it works, arc renews sudo every minute so a long build does not stop at a password prompt. Build scripts run as your user in that window, as they do in the five minutes after any `sudo`. Renewal pauses whenever a prompt is waiting. A prompt left unanswered for 30 seconds, and the end of a long run, raise a desktop notification through `notify-send` if it is installed.
+
+If approved AUR packages do not install, arc still finishes the cache cleanup and reboot prompt, then exits non-zero. Declining a prompt is not a failure.
 
 After you approve, arc owns yay's stdin and answers yay's `Proceed with install?` and pacman's `Proceed with installation?` itself — but only while the transaction matches what you approved. If yay pulls in an AUR dependency you never saw, or pacman's package list contains anything outside the approved plan, arc stops and puts the decision to you in its own wording, naming exactly what is extra. Any other prompt (a provider choice, an unexpected question) is shown verbatim and your answer is passed through.
 
@@ -135,4 +142,4 @@ The same applies to a new `npm install`, `pip install`, or `cargo install` for a
 5. Does anything require effort to read? Obfuscation is a red flag by itself.
 6. Cross-check arc's findings: maintainer/adoption flags raise the bar for everything above.
 
-When in doubt, answer `n` at arc's AUR prompt or press `Ctrl-C`. Nothing installs, and the package stays flagged. Arc commits its trusted baseline only after a yay run succeeds and the installed versions match the reviewed plan, so a rejected diff appears again on the next update.
+When in doubt, answer `r` or `n` at arc's prompt or press `Ctrl-C`. Nothing installs, and the package stays flagged. Arc commits its trusted baseline only after a yay run succeeds and the installed versions match the reviewed plan, so a rejected diff appears again on the next update.

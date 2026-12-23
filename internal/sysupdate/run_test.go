@@ -29,6 +29,7 @@ func testDepsKernelStable(t *testing.T) Deps {
 		Stdin:             stdinWith(t, "\n"),
 		Out:               io.Discard,
 		Now:               time.Now,
+		Notify:            func(string, string) {},
 		NewLog: func(now time.Time) (*runLog, error) {
 			return newRunLogIn(logDir, now)
 		},

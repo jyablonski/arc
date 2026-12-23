@@ -29,7 +29,7 @@ AI-tool configuration and usage with consistent commands, output, and JSON suppo
 func Execute() {
 	start := time.Now()
 	cmd, err := rootCmd.ExecuteC()
-	recordInvocation(cmd, err == nil, time.Since(start))
+	recordInvocation(cmd, err, time.Since(start))
 	if err != nil {
 		output.Failure(err)
 		os.Exit(1)

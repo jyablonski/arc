@@ -395,6 +395,34 @@ func (r *Reviewer) Commit(res *Result) error {
 	return r.saveCaches(res.files)
 }
 
+// SameReview reports whether other describes exactly what r did: the same
+// updates, maintainers, and build-file contents. Review again and compare
+// before building, because an AUR push after the first review is unread.
+// Updates carry the push time, which covers files too large or binary to keep.
+func (r *Result) SameReview(other *Result) bool {
+	if other == nil || !slices.Equal(r.Updates, other.Updates) {
+		return false
+	}
+	for _, u := range r.Updates {
+		if r.baseline[u.Name].Maintainer != other.baseline[u.Name].Maintainer ||
+			!maps.Equal(r.files[u.PackageBase], other.files[u.PackageBase]) {
+			return false
+		}
+	}
+	// Info findings (an out-of-date flag, say) do not change what gets built.
+	return slices.Equal(r.actionable(), other.actionable())
+}
+
+func (r *Result) actionable() []Finding {
+	var out []Finding
+	for _, f := range r.Findings {
+		if f.Severity >= Warn {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func maintOrOrphan(m string) string {
 	if m == "" {
 		return "<orphan>"

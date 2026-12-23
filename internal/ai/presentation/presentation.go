@@ -27,6 +27,9 @@ type UsageOptions struct {
 	Short bool
 	// ROI is the optional subscription-value block shown under the table.
 	ROI ROISummary
+	// ROIHint stands in for the ROI block when it cannot be shown, saying how
+	// to turn it on.
+	ROIHint string
 }
 
 type usageRow struct {
@@ -101,6 +104,9 @@ func PrintUsage(w io.Writer, agg ai.AggregateReport, opts UsageOptions) {
 		for _, l := range roi {
 			sc.Line(l)
 		}
+	} else if opts.ROIHint != "" {
+		sc.Blank()
+		sc.Line(style.Faint(opts.ROIHint))
 	}
 	sc.Flush(verdict)
 }

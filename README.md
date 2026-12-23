@@ -117,7 +117,7 @@ arc mcp sync
 | --- | --- | --- |
 | `setup` | Install tools required by `arc` | `arc setup` |
 | `validate` | Check required tools in `PATH` | `arc validate` |
-| `docker clean` | Prune Docker images, containers, and volumes | `arc docker clean` |
+| `docker clean` | Prune Docker images, containers, and volumes, after asking | `arc docker clean` |
 | `git cleanup` | Remove merged branches and prune remote references | `arc git cleanup` |
 | `aws whoami` | Show the current AWS identity | `arc aws whoami` |
 | `incident [title]` | Send an incident alert to Slack and optionally Discord | `arc incident "Database outage"` |

@@ -23,6 +23,8 @@ type Deps struct {
 	Stdin             *os.File
 	Out               io.Writer
 	Now               func() time.Time
+	// Notify raises a desktop notification when nobody is at the terminal.
+	Notify            func(title, body string)
 	NewLog            func(time.Time) (*runLog, error)
 	RepoPlan          func() ([]PackageChange, error)
 	InstalledVersions func() (map[string]string, error)
@@ -46,6 +48,7 @@ func DefaultDeps() Deps {
 		Stdin:             os.Stdin,
 		Out:               os.Stdout,
 		Now:               time.Now,
+		Notify:            desktopNotify,
 		NewLog:            newRunLog,
 		RepoPlan:          resolveRepoPlan,
 		InstalledVersions: pacman.GetInstalledPackageVersions,
@@ -88,6 +91,9 @@ func mergeDeps(override Deps) Deps {
 	}
 	if override.Now != nil {
 		d.Now = override.Now
+	}
+	if override.Notify != nil {
+		d.Notify = override.Notify
 	}
 	if override.NewLog != nil {
 		d.NewLog = override.NewLog

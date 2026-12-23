@@ -370,3 +370,21 @@ func TestAUROutput_unreadablePacmanPlanIsPutToThePerson(t *testing.T) {
 	require.Equal(t, "n\n", answers.String())
 	require.Contains(t, terminal.String(), "Install the packages above? [Y/n] ")
 }
+
+func TestAUROutput_unreviewedVersionIsPutToThePerson(t *testing.T) {
+	for _, tt := range []struct{ typed, want string }{{"\n", "n\n"}, {"y\n", "y\n"}} {
+		var terminal bytes.Buffer
+		reduced, _, answers := proxy(t, NewRenderer(&terminal, false), tt.typed, aurOutputOptions{
+			approved: approvedSet("cursor-bin", "tool-git"),
+			versions: map[string]string{"cursor-bin": "1:3.21.16-1"},
+		})
+		_, err := io.WriteString(reduced, "Packages (3) cursor-bin-1:3.22.0-1  cursor-bin-debug-1:3.22.0-1  tool-git-r12.abc-1\n\n:: Proceed with installation? [Y/n] ")
+		require.NoError(t, err)
+
+		require.Equal(t, tt.want, answers.String(), "Enter must not install a version nobody reviewed")
+		require.Equal(t, tt.want == "n\n", reduced.Declined())
+		require.Contains(t, terminal.String(), "yay built 2 versions arc did not review: cursor-bin 1:3.22.0-1 (approved 1:3.21.16-1)")
+		require.NotContains(t, terminal.String(), "tool-git", "VCS packages have no fixed version to compare")
+		require.Contains(t, terminal.String(), "Install anyway? [y/N] ")
+	}
+}

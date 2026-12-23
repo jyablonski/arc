@@ -6,17 +6,21 @@ Each record contains only:
 
 - the command path, such as `update system`
 - whether it succeeded
-- how long it ran
+- how long it ran, and for `update system` how much of that was spent waiting for you
+- for a failure, a coarse category such as `network`, `subprocess`, `missing tool`, or `aur`
 - the timestamp
 
-Arguments, flag values, environment variables, credentials, and command output are not recorded. Nothing is uploaded.
+Arguments, flag values, environment variables, credentials, error messages, and command output are not recorded. Nothing is uploaded.
 
 ## View statistics
 
 ```bash
 arc stats
+arc stats --since 2026-12-01
 arc stats --json
 ```
+
+`median` and `p90` describe a typical and a slow run. `waiting` is the part of `total time` spent on an unanswered prompt; other commands show `—` because they do not measure it, as do runs recorded before arc did. Below the table, `runs by month` follows the five most-used commands over up to six months, and `failures by kind` groups failures by category. Failures recorded before categories existed appear as `unrecorded`.
 
 The log is stored at:
 
