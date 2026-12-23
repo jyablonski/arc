@@ -185,3 +185,24 @@ func TestRunAIUsage_printsROIWhenConfigured(t *testing.T) {
 	require.Contains(t, out, "$1.00")
 	require.Contains(t, out, "1.3x")
 }
+
+func TestUsageROI_saysHowToTurnItOn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	summary, hint := usageROI(t.Context(), nil, time.Now())
+	require.Empty(t, summary.Entries)
+	require.Contains(t, hint, "ai.json")
+
+	path, err := ai.ConfigPath()
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), filemode.Dir))
+	require.NoError(t, os.WriteFile(path, []byte(`{"subscriptions":`), 0o600))
+	_, hint = usageROI(t.Context(), nil, time.Now())
+	require.Contains(t, hint, "subscription value unavailable", "a typo in the file must not hide the block silently")
+
+	require.NoError(t, os.WriteFile(path, []byte(`{"subscriptions":{"claude":20}}`), 0o600))
+	_, hint = usageROI(t.Context(), nil, time.Now())
+	require.Empty(t, hint)
+}

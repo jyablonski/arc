@@ -1,8 +1,9 @@
 // Package stats records arc command invocations to a local append-only JSONL
 // log and aggregates them for `arc stats`. Only the canonical command path,
-// outcome, and duration are stored — never arguments, flag values, or any
-// environment data — and nothing leaves the machine. Recording is best-effort:
-// callers ignore failures so tracking can never break the command being run.
+// outcome, failure category, and timings are stored — never arguments, flag
+// values, or any environment data — and nothing leaves the machine. Recording
+// is best-effort: callers ignore failures so tracking can never break the
+// command being run.
 package stats
 
 import (
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +34,12 @@ type Entry struct {
 	Command    string    `json:"cmd"`
 	OK         bool      `json:"ok"`
 	DurationMS int64     `json:"ms"`
+	// WaitMS is the part of DurationMS spent blocked on the person. Only
+	// commands that measure it set it.
+	WaitMS int64 `json:"wait_ms,omitempty"`
+	// Kind is the failure category, never the error text, which can name
+	// packages, paths or hosts.
+	Kind string `json:"kind,omitempty"`
 }
 
 // Enabled reports whether tracking is on (the default). Only an explicit
@@ -125,6 +133,16 @@ type CommandStats struct {
 	FirstUsed time.Time `json:"first_used"`
 	LastUsed  time.Time `json:"last_used"`
 	TotalMS   int64     `json:"total_ms"`
+	// MedianMS and P90MS describe a typical and a slow run; TotalMS alone
+	// lets a few abandoned prompts look like slow work.
+	MedianMS int64 `json:"median_ms"`
+	P90MS    int64 `json:"p90_ms"`
+	WaitMS   int64 `json:"wait_ms"`
+	// FailureKinds counts failures by category. Failures recorded before
+	// categories existed count as "unrecorded".
+	FailureKinds map[string]int `json:"failure_kinds,omitempty"`
+	// Months counts invocations by local calendar month ("2026-07").
+	Months map[string]int `json:"months"`
 }
 
 // Report is the aggregated view rendered by `arc stats`.
@@ -133,19 +151,47 @@ type Report struct {
 	Commands []CommandStats `json:"commands"`
 }
 
+// MonthFormat is the layout of CommandStats.Months keys.
+const MonthFormat = "2006-01"
+
+// Since returns the entries recorded at or after start.
+func Since(entries []Entry, start time.Time) []Entry {
+	var out []Entry
+	for _, e := range entries {
+		if !e.Timestamp.Before(start) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// percentile is the nearest-rank percentile of sorted, non-empty values.
+func percentile(sorted []int64, p int) int64 {
+	return sorted[(len(sorted)*p+99)/100-1]
+}
+
 // Aggregate groups entries by command, most-invoked first (ties break
 // alphabetically so output is stable).
 func Aggregate(entries []Entry) Report {
 	byCmd := make(map[string]*CommandStats)
+	durations := make(map[string][]int64)
 	for _, e := range entries {
 		cs, ok := byCmd[e.Command]
 		if !ok {
-			cs = &CommandStats{Command: e.Command, FirstUsed: e.Timestamp, LastUsed: e.Timestamp}
+			cs = &CommandStats{Command: e.Command, FirstUsed: e.Timestamp, LastUsed: e.Timestamp, Months: map[string]int{}}
 			byCmd[e.Command] = cs
 		}
 		cs.Count++
 		if !e.OK {
 			cs.Failures++
+			if cs.FailureKinds == nil {
+				cs.FailureKinds = map[string]int{}
+			}
+			kind := e.Kind
+			if kind == "" {
+				kind = "unrecorded"
+			}
+			cs.FailureKinds[kind]++
 		}
 		if e.Timestamp.Before(cs.FirstUsed) {
 			cs.FirstUsed = e.Timestamp
@@ -154,10 +200,16 @@ func Aggregate(entries []Entry) Report {
 			cs.LastUsed = e.Timestamp
 		}
 		cs.TotalMS += e.DurationMS
+		cs.WaitMS += e.WaitMS
+		cs.Months[e.Timestamp.Local().Format(MonthFormat)]++
+		durations[e.Command] = append(durations[e.Command], e.DurationMS)
 	}
 
 	report := Report{Total: len(entries), Commands: make([]CommandStats, 0, len(byCmd))}
-	for _, cs := range byCmd {
+	for name, cs := range byCmd {
+		slices.Sort(durations[name])
+		cs.MedianMS = percentile(durations[name], 50)
+		cs.P90MS = percentile(durations[name], 90)
 		report.Commands = append(report.Commands, *cs)
 	}
 	sort.Slice(report.Commands, func(i, j int) bool {

@@ -47,18 +47,22 @@ var updateSelfCmd = &cobra.Command{
 var updateSystemCmd = &cobra.Command{
 	Use:   "system",
 	Short: "Run system package updates",
-	Long: `Update the system packages. On Linux, arc renders and gates the resolved pacman
-transaction, verifies installed versions, optionally updates AUR packages with
-yay, and optionally cleans the package cache.
+	Long: `Update the system packages. On Linux, arc shows the resolved pacman transaction
+and the reviewed AUR updates together, asks once, then runs unattended: it
+installs, verifies installed versions, and optionally cleans the package cache.
 
-Before yay runs, arc triages pending AUR updates for takeover signals, scans
+Before asking, arc triages pending AUR updates for takeover signals, scans
 changed package files for high-signal patterns, and classifies each package's
 build-file change against the last trusted snapshot. Routine bumps (pkgver,
 checksums, metadata) print as one line; anything touching sources, build
 functions, install hooks, or new dependencies shows its diff automatically.
-Answer d at the AUR prompt (or pass --diff) to see every diff. arc then asks
-once per section and answers yay's and pacman's own prompts itself only while
+Answer d at the prompt (or pass --diff) to see every diff, or r to upgrade only
+the repo packages. arc re-checks both plans after you answer and asks again if
+anything changed, and answers yay's and pacman's own prompts itself only while
 the transaction matches what you approved; anything else is put to you.
+
+If a prompt waits more than 30 seconds, or a long run finishes, arc sends a
+desktop notification with notify-send when it is installed.
 
 Routine warnings (e.g. AUR sources without PGP signatures) are counted in the
 closing summary; use -v to print them. Use --log to save complete raw output

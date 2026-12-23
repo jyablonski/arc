@@ -110,3 +110,34 @@ func TestAggregate_empty(t *testing.T) {
 	require.Equal(t, 0, report.Total)
 	require.Empty(t, report.Commands)
 }
+
+func TestAggregate_percentilesWaitKindsAndMonths(t *testing.T) {
+	july := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	august := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	var entries []Entry
+	for i := int64(1); i <= 9; i++ {
+		entries = append(entries, Entry{Timestamp: july, Command: "update system", OK: true, DurationMS: i})
+	}
+	entries = append(entries,
+		Entry{Timestamp: august, Command: "update system", DurationMS: 1000, WaitMS: 900, Kind: "aur"},
+		Entry{Timestamp: august, Command: "clean", DurationMS: 7})
+
+	report := Aggregate(entries)
+	update := report.Commands[0]
+	require.Equal(t, int64(5), update.MedianMS)
+	require.Equal(t, int64(9), update.P90MS, "one abandoned run does not move p90")
+	require.Equal(t, int64(900), update.WaitMS)
+	require.Equal(t, map[string]int{"aur": 1}, update.FailureKinds)
+	require.Equal(t, map[string]int{"2026-07": 9, "2026-08": 1}, update.Months)
+
+	clean := report.Commands[1]
+	require.Equal(t, int64(7), clean.MedianMS)
+	require.Equal(t, int64(7), clean.P90MS)
+	require.Equal(t, map[string]int{"unrecorded": 1}, clean.FailureKinds)
+}
+
+func TestSince_includesTheStart(t *testing.T) {
+	start := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	entries := []Entry{{Timestamp: start.Add(-time.Second)}, {Timestamp: start}, {Timestamp: start.Add(time.Hour)}}
+	require.Equal(t, entries[1:], Since(entries, start))
+}

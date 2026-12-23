@@ -140,7 +140,9 @@ func TestOutputGrammar_everyCommandSharesOneFrame(t *testing.T) {
 			title: "arc docker clean",
 			setup: func(t *testing.T) (*cobra.Command, []string) {
 				setRunner(t, okRunner("Deleted Images:\nsha256:abc\n\nTotal reclaimed space: 1.2GB\n", nil))
-				return dockerCmd, nil
+				dockerCleanYes = true
+				t.Cleanup(func() { dockerCleanYes = false })
+				return dockerCleanCmd, nil
 			},
 			closing:  "✓ docker cleanup complete",
 			contains: []string{"✓ images pruned (1.2GB)", "✓ volumes pruned (1.2GB)"},
@@ -150,7 +152,9 @@ func TestOutputGrammar_everyCommandSharesOneFrame(t *testing.T) {
 			title: "arc docker clean",
 			setup: func(t *testing.T) (*cobra.Command, []string) {
 				setRunner(t, okRunner("", errors.New("daemon not running")))
-				return dockerCmd, nil
+				dockerCleanYes = true
+				t.Cleanup(func() { dockerCleanYes = false })
+				return dockerCleanCmd, nil
 			},
 			closing:  "⚠ 3 of 3 prunes failed",
 			contains: []string{"⚠ images not pruned: daemon not running"},

@@ -61,7 +61,12 @@ public or app-server APIs. Failures are isolated per provider.
 Credentials are read fresh each run and are never written to the cache
 (~/.cache/arc/ai-usage.json stores only aggregated numbers).
 
-Use --provider to fetch one provider. Cache is skipped when --provider is set.`,
+Use --provider to fetch one provider. Cache is skipped when --provider is set.
+
+To compare what you pay with what this month's local usage would have cost at
+API rates, put your monthly prices in USD in ~/.config/arc/ai.json:
+
+  {"subscriptions": {"claude": 20, "codex": 20}}`,
 	RunE: runAIUsage,
 }
 
@@ -160,7 +165,7 @@ func runAIUsage(cmd *cobra.Command, args []string) error {
 	}
 	opts := presentation.UsageOptions{Now: now, Cached: cached, Short: aiUsageShort}
 	if !aiUsageShort {
-		opts.ROI = usageROI(cmd.Context(), filters, now)
+		opts.ROI, opts.ROIHint = usageROI(cmd.Context(), filters, now)
 	}
 	presentation.PrintUsage(os.Stdout, agg, opts)
 	return ai.ExitErrorIfAllProvidersFailed(agg)
@@ -491,11 +496,18 @@ func parseHistoryDateFlag(raw string) (time.Time, error) {
 	return t, nil
 }
 
-func usageROI(ctx context.Context, filters []string, now time.Time) presentation.ROISummary {
+func usageROI(ctx context.Context, filters []string, now time.Time) (presentation.ROISummary, string) {
 	var summary presentation.ROISummary
 	cfg, ok, err := ai.ReadConfig()
-	if err != nil || !ok || !cfg.HasSubscriptions() {
-		return summary
+	if err != nil {
+		return summary, "subscription value unavailable: " + err.Error()
+	}
+	if !ok || !cfg.HasSubscriptions() {
+		path, err := ai.ConfigPath()
+		if err != nil {
+			return summary, ""
+		}
+		return summary, "set monthly prices in " + output.TildePath(path) + " to see subscription value (arc ai usage --help)"
 	}
 	report := ai.RunHistoryProviders(ctx, localHistoryProviders(), filters, ai.CurrentMonthOptions(now), ai.NewLayeredPricer(), "provider")
 	byProvider := map[string]float64{}
@@ -524,7 +536,7 @@ func usageROI(ctx context.Context, filters []string, now time.Time) presentation
 	if summary.SubscriptionCost > 0 {
 		summary.Multiple = summary.EquivalentCost / summary.SubscriptionCost
 	}
-	return summary
+	return summary, ""
 }
 
 func reportPeriodStart(now time.Time) time.Time {

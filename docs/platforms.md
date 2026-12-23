@@ -24,7 +24,7 @@ The command name is shared, but the result is not always identical. For example,
 
 `arc` expects an Arch-style package environment with pacman. AUR workflows use yay when it is installed.
 
-- `arc update system` updates repository packages, reviews AUR changes, and then lets pacman or yay perform the update.
+- `arc update system` resolves repository updates and reviews AUR changes, asks once, and then lets pacman and yay perform the update.
 - `arc clean` clears the pacman cache, removes orphaned packages, and cleans `arc` update logs. Use `--logs-only` to remove only the logs.
 - `arc packages` and `arc installed` read pacman package metadata.
 - `arc sleep` uses `systemctl suspend`.

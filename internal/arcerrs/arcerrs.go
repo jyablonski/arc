@@ -33,5 +33,9 @@ var (
 
 	ErrUpdateLogLinuxOnly = errors.New("--log is only supported for system updates on Linux")
 
+	ErrAURUpdateFailed = errors.New("AUR update failed")
+
+	ErrDockerCleanUnconfirmed = errors.New("docker clean needs confirmation; pass --yes to run it without a prompt")
+
 	ErrAURDiffLinuxOnly = errors.New("--diff is only supported for system updates on Linux")
 )

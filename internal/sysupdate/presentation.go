@@ -288,6 +288,11 @@ func (r Renderer) Prompt(label string, defaultYes bool) {
 	if !defaultYes {
 		choices = "[y/N]"
 	}
+	r.PromptChoices(label, choices)
+}
+
+// PromptChoices is Prompt for a gate that accepts more than yes or no.
+func (r Renderer) PromptChoices(label, choices string) {
 	_, _ = fmt.Fprintf(r.writer(), "  %s %s ", label, r.style().Cyan(choices))
 }
 

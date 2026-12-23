@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jyablonski/arc/internal/arcerrs"
 	"github.com/jyablonski/arc/internal/aurreview"
 	"github.com/stretchr/testify/require"
 )
@@ -203,7 +204,7 @@ func TestRunWithDeps_refreshesSudoAfterEachGate(t *testing.T) {
 	require.Positive(t, pacman)
 	require.Positive(t, yay)
 	require.Equal(t, "sudo -v", calls[pacman-1], "credentials renewed after the repo gate")
-	require.Equal(t, "sudo -v", calls[yay-1], "credentials renewed after the AUR gate")
+	require.Equal(t, "sudo -v", calls[yay-1], "credentials renewed before yay")
 }
 
 func TestRunWithDeps_aurSudoFailureSkipsYay(t *testing.T) {
@@ -229,10 +230,10 @@ func TestRunWithDeps_aurSudoFailureSkipsYay(t *testing.T) {
 	ranYay := false
 	deps.RunAUR = func(io.Writer, *os.File, string, ...string) error { ranYay = true; return nil }
 
-	require.NoError(t, RunWithDeps(deps, Options{SkipCache: true}))
+	require.ErrorIs(t, RunWithDeps(deps, Options{SkipCache: true}), arcerrs.ErrAURUpdateFailed)
 	require.False(t, ranYay)
 	require.Contains(t, out.String(), "AUR authentication failed")
-	require.Contains(t, out.String(), "AUR skipped")
+	require.Contains(t, out.String(), "AUR failed")
 }
 
 func TestRunWithDeps_aurReviewCommitsOnYaySuccess(t *testing.T) {
@@ -322,7 +323,7 @@ func TestRunWithDeps_aurReviewNoCommitOnYayFailure(t *testing.T) {
 	deps.CommitAUR = func(*aurreview.Result) error { committed = true; return nil }
 	deps.RunAUR = func(io.Writer, *os.File, string, ...string) error { return errors.New("boom") }
 
-	require.NoError(t, RunWithDeps(deps, Options{SkipCache: true}))
+	require.ErrorIs(t, RunWithDeps(deps, Options{SkipCache: true}), arcerrs.ErrAURUpdateFailed)
 	require.False(t, committed)
 }
 
@@ -338,7 +339,7 @@ func TestRunWithDeps_aurReviewNoCommitWhenYayExitsWithoutApplyingPlan(t *testing
 	var committed bool
 	deps.CommitAUR = func(*aurreview.Result) error { committed = true; return nil }
 
-	require.NoError(t, RunWithDeps(deps, Options{SkipCache: true}))
+	require.ErrorIs(t, RunWithDeps(deps, Options{SkipCache: true}), arcerrs.ErrAURUpdateFailed)
 	require.False(t, committed)
 }
 
@@ -365,7 +366,14 @@ func TestRunWithDeps_yayFailsContinues(t *testing.T) {
 		return errors.New("yay boom")
 	}
 
-	require.NoError(t, RunWithDeps(deps, Options{SkipCache: true}))
+	cleaned := false
+	deps.RunLogged = func(_ io.Writer, _ bool, _ string, args ...string) error {
+		cleaned = cleaned || args[0] == "paccache"
+		return nil
+	}
+
+	require.ErrorIs(t, RunWithDeps(deps, Options{}), arcerrs.ErrAURUpdateFailed)
+	require.True(t, cleaned, "an AUR failure must not skip the rest of the run")
 	require.True(t, ranYay)
 }
 
